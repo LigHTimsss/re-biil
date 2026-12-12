@@ -17,8 +17,18 @@ static NSString *const RBBackground = @"_TtC10BBListHome20TabBarBackgroundView";
 - (void)itemClick:(UIControl *)item;
 @end
 
+static Class RBClass(NSString *name) {
+    Class c=objc_lookUpClass(name.UTF8String);
+    if (c) return c;
+    if ([name isEqual:RBHomeClass]) return NSClassFromString(@"BBListHome.HomeViewController");
+    if ([name isEqual:RBSearchClass]) return NSClassFromString(@"BBListHome.SearchControl");
+    if ([name isEqual:RBMoreClass]) return NSClassFromString(@"BBListHome.MoreActionView");
+    if ([name isEqual:RBBackground]) return NSClassFromString(@"BBListHome.TabBarBackgroundView");
+    return NSClassFromString(name);
+}
+
 static BOOL RBKind(id obj, NSString *name) {
-    Class c = NSClassFromString(name);
+    Class c = RBClass(name);
     return c && [obj isKindOfClass:c];
 }
 
@@ -78,11 +88,11 @@ static UIVisualEffectView *RBGlass(void) {
     v.userInteractionEnabled = NO;
     v.accessibilityElementsHidden = YES;
     v.layer.cornerCurve = kCACornerCurveContinuous;
-    if (!effect) {
-        v.layer.borderColor = [UIColor colorWithWhite:0.7 alpha:0.32].CGColor;
-        v.layer.borderWidth = 0.6;
-        v.clipsToBounds = YES;
-    }
+    // Keep the edges visible over the original bar's solid dark background.
+    v.layer.borderColor = [UIColor colorWithWhite:0.68 alpha:0.36].CGColor;
+    v.layer.borderWidth = 0.65;
+    v.contentView.backgroundColor = [UIColor colorWithWhite:0.65 alpha:0.10];
+    v.clipsToBounds = YES;
     return v;
 }
 
@@ -159,9 +169,11 @@ static void RBHighlight(UIView *lens, CGRect target) {
 @property(nonatomic,strong) UIButton *magnifier,*categoryIcon;
 @property(nonatomic,strong) UIScrollView *strip;
 @property(nonatomic,copy) NSArray<NSString *> *titles;
-@property(nonatomic,copy) NSArray<UIControl *> *sourceItems;
+@property(nonatomic,copy) NSArray<UIControl *> *sourceItems, *displayedTabs;
 @property(nonatomic) NSInteger previous;
-@property(nonatomic) BOOL mounted, folded;
+@property(nonatomic) BOOL mounted, folded, topActive, bottomActive, relocated;
+@property(nonatomic) BOOL exposeSearch;
+@property(nonatomic,copy) NSString *status;
 @property(nonatomic,weak) UILabel *followLabel;
 @property(nonatomic,copy) NSString *followOriginal;
 @property(nonatomic) NSUInteger ticks;
@@ -176,6 +188,7 @@ static void RBHighlight(UIView *lens, CGRect target) {
 - (void)unmount {
     if (!_mounted) return;
     _mounted=NO;
+    _topActive=_bottomActive=_relocated=NO;
     [_row removeFromSuperview]; [_group removeFromSuperview];
     [_circle removeFromSuperview]; [_magnifier removeFromSuperview];
     for (UIView *v in _hidden.keyEnumerator)
@@ -185,7 +198,7 @@ static void RBHighlight(UIView *lens, CGRect target) {
     [_pageFrame restore];
     if ([_followLabel.text isEqualToString:@"关注"]) _followLabel.text=_followOriginal;
     _followLabel=nil; _followOriginal=nil;
-    _sourceItems=nil; _titles=nil;
+    _sourceItems=nil; _titles=nil; _displayedTabs=nil;
 }
 - (void)stop { [_timer invalidate]; _timer=nil; [self unmount]; }
 
@@ -199,8 +212,9 @@ static void RBHighlight(UIView *lens, CGRect target) {
     [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
-- (void)mount {
+- (void)mountTop:(BOOL)top bottom:(BOOL)bottom relocate:(BOOL)relocate {
     _mounted=YES;
+    _topActive=top; _bottomActive=bottom; _relocated=relocate;
     _previous=-1;
     _hidden=[NSMapTable weakToStrongObjectsMapTable];
     _pageFrame=[RBFrame new];
@@ -219,16 +233,16 @@ static void RBHighlight(UIView *lens, CGRect target) {
     [_row addSubview:_strip];
     _categoryIcon=[self icon:@"square.grid.2x2" label:@"分区" action:@selector(categoryTapped) size:17];
     [_row addSubview:_categoryIcon];
-    [_home.view addSubview:_row];
+    if (top) [_home.view addSubview:_row];
 
     _group=RBGlass();
     _tabLens=[UIView new];
     _tabLens.backgroundColor=[UIColor.labelColor colorWithAlphaComponent:0.08];
     [_group.contentView addSubview:_tabLens];
-    [_bottom insertSubview:_group atIndex:0];
+    if (bottom) [_bottom insertSubview:_group atIndex:0];
     _circle=RBGlass();
     _magnifier=[self icon:@"magnifyingglass" label:@"搜索" action:@selector(searchTapped) size:23];
-    [_bottom addSubview:_circle]; [_bottom addSubview:_magnifier];
+    if (relocate) { [_bottom addSubview:_circle]; [_bottom addSubview:_magnifier]; }
 }
 
 - (void)searchTapped {
@@ -238,7 +252,12 @@ static void RBHighlight(UIView *lens, CGRect target) {
         RBAction(_compactSearch) && (_folded || _search.hidden || !RBAction(button))) button=_compactSearch;
     UIControlEvents event=RBAction(button);
     if (event && button.window && !button.hidden) [button sendActionsForControlEvents:event];
-    else [self unmount];
+    else if (![button accessibilityActivate]) {
+        // Keep the real control available if the app changes its activation path.
+        _exposeSearch=YES;
+        [self unmount];
+        [self refresh];
+    }
 }
 - (void)categoryTapped {
     UIControlEvents event=RBAction(_category);
@@ -262,7 +281,7 @@ static void RBHighlight(UIView *lens, CGRect target) {
     for (UIViewController *v=home; v; v=v.parentViewController)
         if (RBKind(v,@"BBPhoneTabBarControllerV2")) {root=v;break;}
     UIView *bar=RBObject(root,@"customTabBar");
-    if (!bar) bar=RBFind(home.view.window,NSClassFromString(@"BBPhoneTabBar"),7);
+    if (!bar) bar=RBFind(home.view.window,NSClassFromString(@"BBPhoneTabBar"),14);
     UIScrollView *tabs=nil,*pager=nil;
     for (UIViewController *child in home.childViewControllers) {
         if (!child.isViewLoaded || ![child respondsToSelector:NSSelectorFromString(@"bfc_tabView")]) continue;
@@ -270,11 +289,14 @@ static void RBHighlight(UIView *lens, CGRect target) {
         pager=RBObject(child,@"bfc_pageView");
         if (RBKind(tabs,@"BFCTabScrollView") && pager) break;
     }
-    if (!tabs) tabs=(id)RBFind(home.view,NSClassFromString(@"BFCTabScrollView"),5);
+    if (!RBKind(tabs,@"BFCTabScrollView")) {
+        tabs=(id)RBFind(home.view,NSClassFromString(@"BFCTabScrollView"),10);
+        pager=nil;
+    }
     if (!pager) pager=(id)RBFind(tabs.superview,NSClassFromString(@"BFCPageScrollView"),2);
-    UIControl *search=(id)RBFind(home.view,NSClassFromString(RBSearchClass),7);
-    UIView *more=RBFind(home.view,NSClassFromString(RBMoreClass),6);
-    UIView *back=RBFind(home.view,NSClassFromString(RBBackground),6);
+    UIControl *search=(id)RBFind(home.view,RBClass(RBSearchClass),12);
+    UIView *more=RBFind(home.view,RBClass(RBMoreClass),12);
+    UIView *back=RBFind(home.view,RBClass(RBBackground),12);
     if (tabs!=_channels || pager!=_pager || bar!=_bottom || _search!=search || more!=_more || back!=_background)
         [self unmount];
     _channels=(id)tabs; _pager=pager; _bottom=(id)bar; _search=search; _more=more; _background=back;
@@ -282,18 +304,42 @@ static void RBHighlight(UIView *lens, CGRect target) {
     _compactSearch=RBMoreButton(more,"$__lazy_storage_$_searchButton");
 }
 
-- (BOOL)ready {
-    if (!RBKind(_channels,@"BFCTabScrollView") || !RBKind(_bottom,@"BBPhoneTabBar") ||
-        ![_pager isKindOfClass:UIScrollView.class] || ![_search isKindOfClass:UIControl.class] ||
-        !_bottom.window || !_channels.window || !_pager.window || !_search.window ||
-        _bottom.hidden || _bottom.alpha<0.05 || _channels.hidden ||
-        _home.view.window!=_bottom.window || _pager.superview!=_channels.superview) return NO;
-    if (![_channels respondsToSelector:@selector(items)] || ![_bottom respondsToSelector:@selector(items)] ||
-        ![_channels respondsToSelector:@selector(selectIndex)] || ![_bottom respondsToSelector:@selector(selectIndex)]) return NO;
-    if ((_search.hidden || !RBAction(_search)) &&
-        (!_compactSearch || _compactSearch.hidden || !RBAction(_compactSearch))) return NO;
-    if (!_mounted && _search.alpha<0.05 && !RBAction(_compactSearch)) return NO;
-    return YES;
+// Count the actual hittable tab controls. A hidden store item or a cached publish
+// model in bar.items must not veto the layout of the remaining three controls.
+- (NSArray<UIControl *> *)visibleButtons {
+    if (!RBKind(_bottom,@"BBPhoneTabBar") || !_bottom.window || _bottom.window!=_home.view.window ||
+        _bottom.hidden || _bottom.alpha<0.05) return nil;
+    NSMutableArray *visible=[NSMutableArray array];
+    for (UIView *v in _bottom.subviews) {
+        if (v.hidden || v.alpha<0.01 || CGRectIsEmpty(v.bounds)) continue;
+        if (RBKind(v,@"BBPhoneTabBarPublishItem") && CGRectIntersectsRect(v.frame,_bottom.bounds))
+            return nil;
+        if (RBKind(v,@"BBPhoneTabBarItem") && CGRectIntersectsRect(v.frame,_bottom.bounds))
+            [visible addObject:v];
+    }
+    [visible sortUsingComparator:^NSComparisonResult(UIView *a,UIView *b) {
+        return [@(a.center.x) compare:@(b.center.x)];
+    }];
+    if (!visible.count) {
+        NSArray *raw=RBObject(_bottom,@"items");
+        if ([raw isKindOfClass:NSArray.class]) {
+            for (UIView *item in raw) {
+                if (RBKind(item,@"BBPhoneTabBarItem") && item.window && !item.hidden &&
+                    item.alpha>0.01 && [item isDescendantOfView:_bottom] &&
+                    !CGRectIsEmpty(item.bounds)) [visible addObject:item];
+            }
+        }
+    }
+    return visible;
+}
+
+- (NSArray *)topItems {
+    if (!RBKind(_channels,@"BFCTabScrollView") || !_channels.window || _channels.hidden ||
+        ![_channels respondsToSelector:@selector(items)] ||
+        ![_channels respondsToSelector:@selector(selectIndex)]) return nil;
+    NSArray *items=_channels.items;
+    if (![items isKindOfClass:NSArray.class] || items.count<2 || items.count>20) return nil;
+    return items;
 }
 
 - (NSArray *)readTitles:(NSArray *)items {
@@ -360,75 +406,104 @@ static void RBHighlight(UIView *lens, CGRect target) {
 
 - (BOOL)render {
     UIView *host=_home.view;
-    if (![self ready]) return NO;
-    NSArray *items=_channels.items;
-    NSArray *bottom=_bottom.items;
-    NSInteger selected=_channels.selectIndex, mainIndex=_bottom.selectIndex;
-    if (![items isKindOfClass:NSArray.class] || items.count<5 || items.count>20 ||
-        ![bottom isKindOfClass:NSArray.class] || bottom.count!=4 ||
-        selected<0 || selected>=(NSInteger)items.count || mainIndex!=0) return NO;
-    for (UIView *v in bottom)
-        if (!RBKind(v,@"BBPhoneTabBarItem") || v.superview!=_bottom || v.hidden ||
-            !CGAffineTransformIsIdentity(v.transform) || CGRectIsEmpty(v.bounds)) return NO;
-    for (UIView *v in _bottom.subviews)
-        if (RBKind(v,@"BBPhoneTabBarPublishItem") && !v.hidden && v.alpha>0.05) return NO;
+    CGFloat width=host.bounds.size.width;
+    if (width<320 || width>host.bounds.size.height ||
+        UIContentSizeCategoryIsAccessibilityCategory(host.traitCollection.preferredContentSizeCategory)) {
+        _status=@"layout";
+        return NO;
+    }
+    NSArray *bottom=[self visibleButtons];
+    NSArray *items=[self topItems];
+    CGFloat bh=_bottom.bounds.size.height,bw=_bottom.bounds.size.width;
+    BOOL bottomOK=RBSupportedCount((unsigned)bottom.count) && bw>=320 && bh>=46 && bh<=150;
+    NSInteger selected=items.count?_channels.selectIndex:-1;
     NSArray *titles=_titles;
     if (![_sourceItems isEqualToArray:items] || _ticks%10==0) {
         titles=[self readTitles:items];
-        if (!titles.count) return NO;
         if (![titles isEqualToArray:_titles]) _sourceItems=nil;
     }
-    CGFloat width=host.bounds.size.width, safe=host.safeAreaInsets.top;
-    CGFloat bh=_bottom.bounds.size.height,bw=_bottom.bounds.size.width;
-    if (width<320 || width>host.bounds.size.height || bw<320 || bh<46 || bh>150 ||
-        UIContentSizeCategoryIsAccessibilityCategory(host.traitCollection.preferredContentSizeCategory)) return NO;
     CGRect original=[_channels convertRect:_channels.bounds toView:host];
+    BOOL topOK=items.count>0 && selected>=0 && selected<(NSInteger)items.count &&
+        titles.count==items.count && original.size.height>=16 && original.size.height<=90 &&
+        original.origin.y<175 && original.size.width>=105;
+    BOOL hasSearch=[_search isKindOfClass:UIControl.class] && _search.window && !_search.hidden &&
+        _search.enabled && _search.userInteractionEnabled;
+    BOOL compact=_compactSearch.window && !_compactSearch.hidden && RBAction(_compactSearch);
+    BOOL canOpen=hasSearch && (RBAction(_search) || _search.gestureRecognizers.count || compact);
+    BOOL category=_category && !_category.hidden && _category.alpha>0.01 && RBAction(_category);
+    BOOL unknownMore=_more && !_more.hidden && _more.bounds.size.width>8 &&
+        (!_category && !_compactSearch && _more.subviews.count);
+    if (_category && !_category.hidden && _category.enabled && !RBAction(_category)) unknownMore=YES;
+    CGFloat safe=host.safeAreaInsets.top;
     CGRect search=[_search convertRect:_search.bounds toView:host];
-    if (original.size.height<16 || original.size.height>90 || original.origin.y>safe+105 ||
-        !CGAffineTransformIsIdentity(_pager.transform)) return NO;
-    // Expanded: use precisely the old search slot. Folded: use the original tab row.
     BOOL expanded=CGRectGetMidY(search)>=safe+12 && search.size.width>90 &&
-                  CGRectGetMidY(search)<CGRectGetMidY(original)-14 && !_search.hidden;
-    CGFloat y=MAX(safe,(expanded?CGRectGetMidY(search):CGRectGetMidY(original))-22);
+        CGRectGetMidY(search)<CGRectGetMidY(original)-14 && hasSearch;
     CGFloat left=expanded?MAX(6,CGRectGetMinX(search)):12;
     CGFloat right=expanded?MIN(width-6,CGRectGetMaxX(search)):width-12;
-    BOOL category=_category && !_category.hidden && _category.alpha>0.01 && RBAction(_category);
-    if (_category && !_category.hidden && _category.enabled && !RBAction(_category) &&
-        _more && !_more.hidden && _more.bounds.size.width>8) return NO;
-    if (_more && !_more.hidden && _more.bounds.size.width>8 &&
-        !_category && !_compactSearch && _more.subviews.count) return NO;
+    CGFloat y=MAX(safe,(expanded?CGRectGetMidY(search):CGRectGetMidY(original))-22);
     CGFloat w=right-left-(category?38:0);
-    if (w<105) return NO;
-
-    if (!_mounted) [self mount];
-    _folded=!expanded;
-    _titles=titles;
-    [self conceal:_search];
-    [self conceal:_channels];
-    [self conceal:_background];
-    [self conceal:_more];
-    RBPlace(_row,CGRectMake(left,y,right-left,44));
-    _categoryIcon.hidden=!category;
-    RBPlace(_categoryIcon,CGRectMake(w,0,38,44));
-    RBCapsule(_plate,CGRectMake(0,2,w,40));
-    RBPlace(_strip,CGRectMake(0,0,w,44));
-    [self layoutStrip:items selected:selected];
-
-    // The pager and tab strip are siblings. Move only the top edge of the pager.
-    CGRect page=[_pageFrame baseline:_pager];
-    CGFloat edge=[host convertPoint:CGPointMake(0,y+44) toView:_pager.superview].y;
-    CGFloat delta=RBExpandPage(page.origin.y,page.size.height,edge,original.size.height);
-    page.origin.y-=delta; page.size.height+=delta;
-    [_pageFrame apply:page centered:NO];
-
-    RBGeometry g=RBLayout(bw,bh,_bottom.window.safeAreaInsets.bottom);
+    BOOL move=topOK && bottomOK && w>=105 && !_exposeSearch && !unknownMore &&
+        ((expanded && canOpen) || (!expanded && compact && original.origin.y<=safe+15));
+    if (!move) {
+        // Style the existing row in place and leave the real search and category controls reachable.
+        category=NO;
+        left=MAX(6,CGRectGetMinX(original));
+        right=MIN(width-6,CGRectGetMaxX(original));
+        if (_more.window && !_more.hidden) {
+            CGFloat edge=CGRectGetMinX([_more convertRect:_more.bounds toView:host]);
+            if (edge>width/2) right=MIN(right,edge);
+        }
+        w=right-left;
+        y=CGRectGetMidY(original)-22;
+        if (w<105) topOK=NO;
+    }
+    if (_ticks<50 || !_status)
+        _status=[NSString stringWithFormat:@"T%lu B%lu S%d C%d P%d M%d",
+            (unsigned long)items.count,(unsigned long)bottom.count,
+            canOpen?1:0,unknownMore?0:1,_pager.window?1:0,move?1:0];
+    if (!topOK && !bottomOK) return NO;
+    if (_mounted && (_topActive!=topOK || _bottomActive!=bottomOK || _relocated!=move)) [self unmount];
+    if (!_mounted) [self mountTop:topOK bottom:bottomOK relocate:move];
+    if (topOK) {
+        _folded=!expanded;
+        _titles=titles;
+        if (move) { [self conceal:_search]; [self conceal:_more]; }
+        [self conceal:_channels];
+        [self conceal:_background];
+        RBPlace(_row,CGRectMake(left,y,right-left,44));
+        _categoryIcon.hidden=!category;
+        RBPlace(_categoryIcon,CGRectMake(w,0,38,44));
+        RBCapsule(_plate,CGRectMake(0,2,w,40));
+        RBPlace(_strip,CGRectMake(0,0,w,44));
+        [self layoutStrip:items selected:selected];
+        if (move && [_pager isKindOfClass:UIScrollView.class] && _pager.window &&
+            CGAffineTransformIsIdentity(_pager.transform)) {
+            CGRect page=[_pageFrame baseline:_pager];
+            CGFloat edge=[host convertPoint:CGPointMake(0,y+44) toView:_pager.superview].y;
+            CGFloat delta=RBExpandPage(page.origin.y,page.size.height,edge,original.size.height);
+            page.origin.y-=delta; page.size.height+=delta;
+            [_pageFrame apply:page centered:NO];
+        }
+    }
+    if (!bottomOK) return YES;
+    NSInteger mainIndex=0;
+    RBGeometry g=RBLayout(bw,bh,_bottom.window.safeAreaInsets.bottom,(unsigned)bottom.count,move);
     [self conceal:RBObject(_bottom,@"bgImgView")];
     [self conceal:RBObject(_bottom,@"topLine")];
     RBCapsule(_group,CGRectMake(g.x,g.y,g.group,g.h));
-    for (NSUInteger i=0;i<4;i++) {
+    if (![_displayedTabs isEqualToArray:bottom]) {
+        for (RBFrame *slot in _slots) [slot restore];
+        _displayedTabs=[bottom copy];
+    }
+    for (NSUInteger i=0;i<bottom.count;i++) {
+        UIControl *button=bottom[i];
+        if (button.selected || RBKind(button,@"BBPhoneHomeTabBarItem")) mainIndex=i;
+        if (!CGAffineTransformIsIdentity(button.transform)) continue;
         RBFrame *slot=_slots[i];
         [slot baseline:bottom[i]];
-        [slot apply:CGRectMake(g.x+5+i*g.slot,g.y,g.slot,g.h) centered:YES];
+        CGRect frame=CGRectMake(g.x+5+i*g.slot,g.y,g.slot,g.h);
+        if (button.superview!=_bottom) frame=[button.superview convertRect:frame fromView:_bottom];
+        [slot apply:frame centered:YES];
     }
     // Preserve the original follow/dynamic route and badge. Change only its visible caption.
     UILabel *follow=RBObject(bottom[1],@"titleLabel");
@@ -448,7 +523,7 @@ static void RBHighlight(UIView *lens, CGRect target) {
         [self unmount]; return;
     }
     _ticks++;
-    if (!_channels.window || !_bottom.window || !_search.window || !_pager.window || _ticks%12==1)
+    if (_ticks%12==1 || (_ticks%3==1 && (!_channels.window || !_bottom.window || !_search.window)))
         [self discover];
     if (![self render]) [self unmount];
 }
@@ -466,38 +541,90 @@ static void RBHighlight(UIView *lens, CGRect target) {
 }
 @end
 
-// Scope all lifecycle observations to BBListHome.HomeViewController, including inherited methods.
-static char RBKey;
-static void RBObserve(Class cls,SEL selector,BOOL entering) {
-    Method method=class_getInstanceMethod(cls,selector);
-    if (!method) return;
-    IMP previous=method_getImplementation(method);
-    IMP callback=imp_implementationWithBlock(^(UIViewController *controller,BOOL animated){
-        ((void (*)(id,SEL,BOOL))previous)(controller,selector,animated);
-        RBSession *s=objc_getAssociatedObject(controller,&RBKey);
-        if (entering) {
-            if (!s) {
-                s=[RBSession new]; s.home=controller;
-                objc_setAssociatedObject(controller,&RBKey,s,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            [s start];
-        } else {
-            [s stop];
-            objc_setAssociatedObject(controller,&RBKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-    });
-    class_replaceMethod(cls,selector,callback,method_getTypeEncoding(method));
+// Look up the visible home through the active controller tree as well as its Swift class.
+// Signing tools can change the bundle version. package.py validates the exact executable
+// before packaging, so runtime discovery does not depend on plist version strings.
+static UIWindow *RBWindow(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] ||
+            scene.activationState!=UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows)
+            if (window.isKeyWindow && window.rootViewController) return window;
+    }
+    return nil;
+}
+
+static UIViewController *RBVisible(UIViewController *vc, int remaining) {
+    if (!vc || remaining<=0 || !vc.viewIfLoaded.window || vc.view.hidden || vc.view.alpha<0.01) return nil;
+    if (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) return nil;
+    if ([vc isKindOfClass:UINavigationController.class])
+        return RBVisible(((UINavigationController *)vc).visibleViewController,remaining-1);
+    if ([vc isKindOfClass:UITabBarController.class]) {
+        UIViewController *selected=((UITabBarController *)vc).selectedViewController;
+        if (selected) return RBVisible(selected,remaining-1);
+    }
+    if (RBKind(vc,RBHomeClass) ||
+        ([vc respondsToSelector:NSSelectorFromString(@"makeFoldWithAnimated:")] &&
+         [vc respondsToSelector:NSSelectorFromString(@"bfc_tabHeightInTabController:")] &&
+         [vc respondsToSelector:NSSelectorFromString(@"isHomeViewStatusDidAppear")])) return vc;
+    for (UIViewController *child in vc.childViewControllers) {
+        UIViewController *found=RBVisible(child,remaining-1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+// A single short-lived status on cold start. No window is created, no content is logged.
+static void RBStatus(UIWindow *window, NSString *status) {
+    UILabel *label=[UILabel new];
+    label.text=[@"RB 0.1.1  " stringByAppendingString:status];
+    label.userInteractionEnabled=NO;
+    label.isAccessibilityElement=NO;
+    label.font=[UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+    label.backgroundColor=[UIColor colorWithWhite:0.12 alpha:0.92];
+    label.textAlignment=NSTextAlignmentCenter;
+    label.textColor=UIColor.whiteColor;
+    [label sizeToFit];
+    CGFloat w=MIN(label.bounds.size.width+26,window.bounds.size.width-20);
+    label.frame=CGRectMake((window.bounds.size.width-w)/2,window.safeAreaInsets.top+108,w,32);
+    label.layer.cornerRadius=16;
+    label.clipsToBounds=YES;
+    [window addSubview:label];
+    [UIView animateWithDuration:0.25 delay:4 options:UIViewAnimationOptionAllowUserInteraction
+        animations:^{ label.alpha=0; } completion:^(BOOL finished){ [label removeFromSuperview]; }];
+}
+
+static void RBCheckHome(void) {
+    static RBSession *session;
+    static NSUInteger attempts;
+    static BOOL shown;
+    if (UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
+    UIWindow *window=RBWindow();
+    if (!window) return;
+    UIViewController *home=RBVisible(window.rootViewController,20);
+    if (session && (!home || session.home!=home)) {
+        [session stop];
+        session=nil;
+    }
+    if (home && !session) {
+        session=[RBSession new];
+        session.home=home;
+        [session start];
+    }
+    if (!shown && (++attempts>=24 || (session && session.ticks>10))) {
+        RBStatus(window,session.status ?: @"H0");
+        shown=YES;
+    }
 }
 
 __attribute__((constructor)) static void RBInstall(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 15) return;
-        NSBundle *app=NSBundle.mainBundle;
-        if (![[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"90400100"] ||
-            ![[app objectForInfoDictionaryKey:@"CFBundleExecutable"] isEqual:@"bili-universal"]) return;
-        Class cls=NSClassFromString(RBHomeClass);
-        if (![cls isSubclassOfClass:UIViewController.class]) return;
-        RBObserve(cls,@selector(viewDidAppear:),YES);
-        RBObserve(cls,@selector(viewDidDisappear:),NO);
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion<15) return;
+        NSTimer *watch=[NSTimer timerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *timer){
+            RBCheckHome();
+        }];
+        watch.tolerance=0.05;
+        [NSRunLoop.mainRunLoop addTimer:watch forMode:NSRunLoopCommonModes];
+        RBCheckHome();
     });
 }

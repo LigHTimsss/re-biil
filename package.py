@@ -15,7 +15,7 @@ EXE = APP + "bili-universal"
 MODULE = APP + "Frameworks/ReBiil.dylib"
 LOAD = b"@executable_path/Frameworks/ReBiil.dylib"
 BUILD = Path("build")
-PRODUCT = BUILD / "re-biil-9.4.0-unsigned.ipa"
+PRODUCT = BUILD / "re-biil-9.4.0-v0.1.1-unsigned.ipa"
 
 
 def check(test, message):
@@ -70,7 +70,7 @@ def validate_module(lib):
                 if key in (b"__init_offsets", b"__mod_init_func") and size and off+size<=len(lib):
                     has_init = True
     check(has_init and b"UIKit" in dirs and b"Foundation" in dirs, "Missing initializer or UI dependency")
-    for word in [b"BBPhoneTabBar", b"BBListHome18HomeViewController", b"UIGlassEffect", b"BFCTabScrollView"]:
+    for word in [b"BBPhoneTabBar", b"BBListHome18HomeViewController", b"UIGlassEffect", b"BFCTabScrollView", b"RB 0.1.1", b"visibleButtons"]:
         check(word in lib, "Missing module symbol " + repr(word))
 
 
@@ -85,11 +85,11 @@ def patch(host):
                     first_section = min(first_section, off)
         if cmd == 0x2c:
             check(u32(e, 16) == 0, "Encrypted input unsupported")
-    # A weak dependency lets iOS keep the stock UI if the optional library is unavailable.
+    # Standard embedded library dependency. The app and all nested libraries must be re-signed together.
     end = 32 + size
     width = (24 + len(LOAD) + 1 + 7) & ~7
     check(end + width <= first_section and not any(host[end:end+width]), "No free header padding")
-    record = struct.pack("<6I", 0x80000018, width, 24, 2, 0x10000, 0x10000) + LOAD
+    record = struct.pack("<6I", 0xc, width, 24, 2, 0x10000, 0x10000) + LOAD
     header = bytearray(host[:end])
     struct.pack_into("<II", header, 16, count + 1, size + width)
     return bytes(header) + record.ljust(width, b"\0"), end + width
@@ -132,7 +132,7 @@ def verify(ipa, lib, output):
                 original = src.read(item)
                 prefix, start = patch(original)
                 entries = list(commands(prefix, 2))
-                check(entries[-1][0] == 0x80000018 and entries[-1][1][24:].rstrip(b"\0") == LOAD, "Missing weak load")
+                check(entries[-1][0] == 0xc and entries[-1][1][24:].rstrip(b"\0") == LOAD, "Missing required module load")
                 with out.open(EXE) as actual:
                     check(actual.read(start) == prefix, "Wrong executable header")
                     for p in range(start, len(original), 1024 * 1024):

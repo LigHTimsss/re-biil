@@ -34,7 +34,7 @@ def build_lib():
         run(opt.clang, *flags, "-isysroot", sdk, "-c", "ReBiil.m", "-o", obj)
         run(opt.lld, "-flavor", "darwin", "-arch", "arm64", "-dylib", "-platform_version",
             "ios", "15.0", "16.5", "-syslibroot", sdk, "-lSystem.B", "-lobjc.A", *links,
-            "-install_name", target, "-o", lib, obj)
+            "-adhoc_codesign", "-install_name", target, "-o", lib, obj)
     print("Built", lib, lib.stat().st_size)
 
 
